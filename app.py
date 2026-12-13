@@ -1,783 +1,576 @@
-import math
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from sklearn.linear_model import LogisticRegression
-
 st.set_page_config(
-    page_title="PATRYK VALUE MODEL 1.8",
+    page_title="PATRYK VALUE MODEL 1.9",
     page_icon="⚽",
     layout="wide"
 )
 
-st.title("⚽ PATRYK VALUE MODEL 1.8")
+st.title("⚽ PATRYK VALUE MODEL 1.9")
 
 st.caption(
-    "MODEL HYBRYDOWY | POISSON + RYNEK + AI"
+    "DIAGNOSTYKA VALUE BETÓW | "
+    "KALIBRACJA | ROI | ANALIZA RYNKÓW"
 )
 
 st.warning(
-    "Model badawczy. Historyczne wyniki "
-    "nie gwarantują przyszłych zysków."
+    "To narzędzie diagnostyczne. "
+    "Dodatni historyczny ROI nie potwierdza "
+    "rzeczywistej przewagi nad bukmacherem."
 )
 
 # =====================================
-# 1. DANE
+# 1. WCZYTYWANIE EKSPORTU
 # =====================================
 
-files = st.file_uploader(
-    "Wgraj kilka sezonów CSV Football-Data",
-    type="csv",
-    accept_multiple_files=True
+file = st.file_uploader(
+    "Wgraj eksport CSV z PATRYK MODEL 1.8",
+    type="csv"
 )
 
-if not files:
+if file is None:
+    st.info(
+        "Wgraj plik CSV pobrany z rankingu "
+        "VALUE BETÓW w wersji 1.8."
+    )
     st.stop()
 
-frames = []
+try:
+    df = pd.read_csv(file, encoding="utf-8-sig")
 
-for file in files:
+except Exception as error:
+    st.error(f"Błąd odczytu CSV: {error}")
+    st.stop()
 
-    try:
-        data = pd.read_csv(file)
+required = [
+    "Data",
+    "Mecz",
+    "Rynek",
+    "Kurs",
+    "P hybrydowe %",
+    "P rynku fair %",
+    "EV %",
+    "Trafiony",
+    "Zysk"
+]
 
-        required = [
-            "Date",
-            "HomeTeam",
-            "AwayTeam",
-            "FTHG",
-            "FTAG"
-        ]
+missing = [
+    column for column in required
+    if column not in df.columns
+]
 
-        missing = [
-            col for col in required
-            if col not in data.columns
-        ]
+if missing:
+    st.error(f"Brak wymaganych kolumn: {missing}")
+    st.stop()
 
-        if missing:
-            st.error(f"Brak kolumn: {missing}")
-            st.stop()
+# =====================================
+# 2. KONTROLA DANYCH
+# =====================================
 
-        data["Date"] = pd.to_datetime(
-            data["Date"],
-            dayfirst=True,
-            errors="coerce"
-        )
-
-        for col in ["FTHG", "FTAG"]:
-            data[col] = pd.to_numeric(
-                data[col],
-                errors="coerce"
-            )
-
-        if "Div" not in data.columns:
-            data["Div"] = "Liga"
-
-        data = data.dropna(
-            subset=required + ["Div"]
-        )
-
-        data = data[
-            (data["FTHG"] >= 0) &
-            (data["FTAG"] >= 0) &
-            (data["FTHG"] % 1 == 0) &
-            (data["FTAG"] % 1 == 0)
-        ]
-
-        frames.append(data)
-
-    except Exception as error:
-        st.error(str(error))
-        st.stop()
-
-df = pd.concat(
-    frames,
-    ignore_index=True
+df["Data"] = pd.to_datetime(
+    df["Data"],
+    errors="coerce"
 )
 
-df = df.drop_duplicates(
-    subset=[
-        "Div",
-        "Date",
-        "HomeTeam",
-        "AwayTeam"
-    ]
-)
+numeric_columns = [
+    "Kurs",
+    "P hybrydowe %",
+    "P rynku fair %",
+    "EV %",
+    "Trafiony",
+    "Zysk"
+]
 
-df = df.sort_values(
-    "Date"
-).reset_index(drop=True)
+for column in numeric_columns:
 
-league = st.selectbox(
-    "Wybierz ligę",
-    sorted(df["Div"].unique())
-)
+    df[column] = pd.to_numeric(
+        df[column],
+        errors="coerce"
+    )
+
+before = len(df)
+
+df = df.dropna(
+    subset=required
+).copy()
 
 df = df[
-    df["Div"] == league
-].copy()
+    (df["Kurs"] > 1)
+    &
+    (df["P hybrydowe %"].between(0, 100))
+    &
+    (df["P rynku fair %"].between(0, 100))
+    &
+    (df["Trafiony"].isin([0, 1]))
+]
 
-# =====================================
-# 2. SEZONY
-# =====================================
-
-df["Sezon"] = np.where(
-    df["Date"].dt.month >= 7,
-    df["Date"].dt.year,
-    df["Date"].dt.year - 1
-).astype(int)
-
-seasons = sorted(
-    df["Sezon"].unique()
+df = df.drop_duplicates(
+    subset=["Data", "Mecz", "Rynek"]
 )
 
-if len(seasons) < 3:
-    st.error(
-        "Potrzebne minimum 3 sezony danych."
-    )
+removed = before - len(df)
+
+if df.empty:
+    st.error("Brak poprawnych danych do analizy.")
     st.stop()
 
-test_year = st.selectbox(
-    "Sezon testowy",
-    seasons[2:],
-    index=len(seasons) - 3,
-    format_func=lambda year:
-        f"{year}/{year + 1}"
+# Sprawdzamy zgodność EV z kursem i modelem.
+
+df["EV przeliczone %"] = (
+    df["P hybrydowe %"] / 100
+    * df["Kurs"]
+    - 1
+) * 100
+
+df["Zysk przeliczony"] = np.where(
+    df["Trafiony"] == 1,
+    df["Kurs"] - 1,
+    -1
 )
 
-train_year = max(
-    year for year in seasons
-    if year < test_year
-)
+ev_errors = (
+    abs(df["EV przeliczone %"] - df["EV %"]) > 0.15
+).sum()
 
-training = df[
-    df["Sezon"] == train_year
-]
-
-testing = df[
-    df["Sezon"] == test_year
-]
-
-history = df[
-    df["Sezon"] < train_year
-]
-
-if min(
-    len(training),
-    len(testing),
-    len(history)
-) < 60:
-
-    st.error(
-        "Za mało danych treningowych "
-        "lub testowych."
-    )
-    st.stop()
+profit_errors = (
+    abs(df["Zysk przeliczony"] - df["Zysk"]) > 0.02
+).sum()
 
 st.success(
-    f"Historia: {len(history)} | "
-    f"Trening: {len(training)} | "
-    f"Test: {len(testing)}"
+    f"Wczytano {len(df)} wskazań."
+)
+
+st.write(
+    f"Odrzucone wiersze: {removed}"
+)
+
+if ev_errors or profit_errors:
+
+    st.warning(
+        f"Niezgodności EV: {ev_errors}. "
+        f"Niezgodności zysku: {profit_errors}."
+    )
+
+# Do dalszych obliczeń używamy wartości
+# przeliczonych z kursów i prawdopodobieństw.
+
+df["EV %"] = df["EV przeliczone %"]
+df["Zysk"] = df["Zysk przeliczony"]
+
+# =====================================
+# 3. PODSTAWOWE STATYSTYKI
+# =====================================
+
+st.header("📊 Wyniki ogólne")
+
+bets = len(df)
+
+wins = int(df["Trafiony"].sum())
+
+profit = df["Zysk"].sum()
+
+roi = profit / bets * 100
+
+hit_rate = wins / bets * 100
+
+average_ev = df["EV %"].mean()
+
+average_odds = df["Kurs"].mean()
+
+col1, col2, col3 = st.columns(3)
+
+col1.metric(
+    "Liczba zakładów",
+    bets
+)
+
+col2.metric(
+    "Historyczne ROI",
+    f"{roi:.2f}%"
+)
+
+col3.metric(
+    "Skuteczność",
+    f"{hit_rate:.2f}%"
+)
+
+col4, col5, col6 = st.columns(3)
+
+col4.metric(
+    "Średnie EV",
+    f"{average_ev:.2f}%"
+)
+
+col5.metric(
+    "Zysk w jednostkach",
+    f"{profit:.2f}"
+)
+
+col6.metric(
+    "Średni kurs",
+    f"{average_odds:.2f}"
 )
 
 # =====================================
-# 3. KURSY
+# 4. ROI WEDŁUG RYNKU
 # =====================================
 
-source = st.selectbox(
-    "Źródło kursów",
-    [
-        "Średnie Avg",
-        "Bet365"
-    ]
+st.header("⚽ Analiza rynków 1X2")
+
+market_results = (
+    df.groupby("Rynek")
+    .agg(
+        Zakłady=("Trafiony", "size"),
+        Trafione=("Trafiony", "sum"),
+        Zysk=("Zysk", "sum"),
+        Średnie_EV=("EV %", "mean"),
+        Średni_kurs=("Kurs", "mean"),
+        P_model=("P hybrydowe %", "mean"),
+        P_rynek=("P rynku fair %", "mean")
+    )
+    .reset_index()
 )
 
-if source == "Średnie Avg":
+market_results["ROI %"] = (
+    market_results["Zysk"]
+    / market_results["Zakłady"]
+    * 100
+)
 
-    odds_cols = {
-        "1": "AvgH",
-        "X": "AvgD",
-        "2": "AvgA"
-    }
+market_results["Skuteczność %"] = (
+    market_results["Trafione"]
+    / market_results["Zakłady"]
+    * 100
+)
 
-else:
+market_results["Różnica EV-ROI"] = (
+    market_results["Średnie_EV"]
+    - market_results["ROI %"]
+)
 
-    odds_cols = {
-        "1": "B365H",
-        "X": "B365D",
-        "2": "B365A"
-    }
+market_results["Różnica P (p.p.)"] = (
+    market_results["P_model"]
+    - market_results["P_rynek"]
+)
 
-PRIOR = 12
-MAX_GOALS = 15
+st.dataframe(
+    market_results.round(2),
+    hide_index=True,
+    use_container_width=True
+)
+
+st.caption(
+    "Różnica P pokazuje, o ile punktów procentowych "
+    "model odbiega od wyceny rynku bez marży."
+)
 
 # =====================================
-# 4. MODEL POISSONA
+# 5. KALIBRACJA PRAWDOPODOBIEŃSTW
 # =====================================
 
-def smooth(values, mean):
+st.header("🎯 Kalibracja prawdopodobieństw")
 
-    return (
-        values.sum() + PRIOR * mean
-    ) / (len(values) + PRIOR)
+st.write(
+    "Porównujemy średnie prawdopodobieństwo "
+    "modelu z rzeczywistą częstością trafień."
+)
 
+calibration = []
 
-def poisson_model(history, home, away):
+for market in ["1", "X", "2"]:
 
-    home_games = history[
-        history["HomeTeam"] == home
+    subset = df[
+        df["Rynek"] == market
     ]
 
-    away_games = history[
-        history["AwayTeam"] == away
-    ]
+    if subset.empty:
+        continue
 
-    if min(
-        len(home_games),
-        len(away_games)
-    ) < 3:
-        return None
+    predicted = subset["P hybrydowe %"].mean()
 
-    avg_home = history["FTHG"].mean()
-    avg_away = history["FTAG"].mean()
+    actual = subset["Trafiony"].mean() * 100
 
-    if min(avg_home, avg_away) <= 0:
-        return None
+    calibration.append({
+        "Rynek": market,
+        "Zakłady": len(subset),
+        "Prognoza modelu %": predicted,
+        "Rzeczywistość %": actual,
+        "Błąd (p.p.)": predicted - actual
+    })
 
-    home_attack = (
-        smooth(
-            home_games["FTHG"],
-            avg_home
-        ) / avg_home
-    )
+calibration_df = pd.DataFrame(calibration)
 
-    home_defence = (
-        smooth(
-            home_games["FTAG"],
-            avg_away
-        ) / avg_away
-    )
+st.dataframe(
+    calibration_df.round(2),
+    hide_index=True,
+    use_container_width=True
+)
 
-    away_attack = (
-        smooth(
-            away_games["FTAG"],
-            avg_away
-        ) / avg_away
-    )
-
-    away_defence = (
-        smooth(
-            away_games["FTHG"],
-            avg_home
-        ) / avg_home
-    )
-
-    lh = float(np.clip(
-        avg_home * home_attack * away_defence,
-        0.1,
-        5
-    ))
-
-    la = float(np.clip(
-        avg_away * away_attack * home_defence,
-        0.1,
-        5
-    ))
-
-    ph = np.array([
-        math.exp(-lh)
-        * lh**i
-        / math.factorial(i)
-        for i in range(MAX_GOALS + 1)
-    ])
-
-    pa = np.array([
-        math.exp(-la)
-        * la**i
-        / math.factorial(i)
-        for i in range(MAX_GOALS + 1)
-    ])
-
-    matrix = np.outer(ph, pa)
-
-    matrix /= matrix.sum()
-
-    i, j = np.indices(matrix.shape)
-
-    return np.array([
-        matrix[i > j].sum(),
-        matrix[i == j].sum(),
-        matrix[i < j].sum()
-    ])
-
+st.caption(
+    "Uwaga: analizujemy tylko zakłady wybrane "
+    "przez model, nie wszystkie mecze. "
+    "To diagnostyka wybranych wskazań, "
+    "a nie pełna kalibracja modelu."
+)
 
 # =====================================
-# 5. USUWANIE MARŻY
+# 6. ANALIZA PRZEDZIAŁÓW EV
 # =====================================
 
-def market_probabilities(odds):
+st.header("💰 Analiza według EV")
 
-    implied = 1 / odds
+ev_bins = [
+    -np.inf,
+    5,
+    10,
+    15,
+    20,
+    30,
+    np.inf
+]
 
-    return implied / implied.sum()
+ev_labels = [
+    "<5%",
+    "5-10%",
+    "10-15%",
+    "15-20%",
+    "20-30%",
+    ">30%"
+]
 
+df["Przedział EV"] = pd.cut(
+    df["EV %"],
+    bins=ev_bins,
+    labels=ev_labels,
+    right=False
+)
+
+ev_results = (
+    df.groupby(
+        "Przedział EV",
+        observed=True
+    )
+    .agg(
+        Zakłady=("Trafiony", "size"),
+        Trafione=("Trafiony", "sum"),
+        Zysk=("Zysk", "sum"),
+        Średnie_EV=("EV %", "mean")
+    )
+    .reset_index()
+)
+
+ev_results["ROI %"] = (
+    ev_results["Zysk"]
+    / ev_results["Zakłady"]
+    * 100
+)
+
+ev_results["Skuteczność %"] = (
+    ev_results["Trafione"]
+    / ev_results["Zakłady"]
+    * 100
+)
+
+st.dataframe(
+    ev_results.round(2),
+    hide_index=True,
+    use_container_width=True
+)
 
 # =====================================
-# 6. GENEROWANIE DANYCH
+# 7. ANALIZA WEDŁUG KURSÓW
 # =====================================
 
-def generate(season):
+st.header("📈 Analiza według wysokości kursu")
 
-    rows = []
+odds_bins = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    10,
+    np.inf
+]
 
-    for day in sorted(
-        season["Date"].unique()
-    ):
+odds_labels = [
+    "1.00-1.99",
+    "2.00-2.99",
+    "3.00-3.99",
+    "4.00-4.99",
+    "5.00-6.99",
+    "7.00-9.99",
+    "10.00+"
+]
 
-        # Tylko mecze rozegrane przed danym dniem.
+df["Przedział kursu"] = pd.cut(
+    df["Kurs"],
+    bins=odds_bins,
+    labels=odds_labels,
+    right=False
+)
 
-        past = df[
-            df["Date"] < day
-        ]
+odds_results = (
+    df.groupby(
+        "Przedział kursu",
+        observed=True
+    )
+    .agg(
+        Zakłady=("Trafiony", "size"),
+        Trafione=("Trafiony", "sum"),
+        Zysk=("Zysk", "sum"),
+        Średnie_EV=("EV %", "mean")
+    )
+    .reset_index()
+)
 
-        matches = season[
-            season["Date"] == day
-        ]
+odds_results["ROI %"] = (
+    odds_results["Zysk"]
+    / odds_results["Zakłady"]
+    * 100
+)
 
-        for _, match in matches.iterrows():
+odds_results["Skuteczność %"] = (
+    odds_results["Trafione"]
+    / odds_results["Zakłady"]
+    * 100
+)
 
-            poisson = poisson_model(
-                past,
-                match["HomeTeam"],
-                match["AwayTeam"]
-            )
-
-            if poisson is None:
-                continue
-
-            try:
-
-                odds = np.array([
-                    float(match[odds_cols[k]])
-                    for k in ["1", "X", "2"]
-                ])
-
-            except (
-                KeyError,
-                TypeError,
-                ValueError
-            ):
-                continue
-
-            if (
-                not np.all(np.isfinite(odds))
-                or np.any(odds <= 1)
-            ):
-                continue
-
-            market = market_probabilities(odds)
-
-            if match["FTHG"] > match["FTAG"]:
-                outcome = 0
-
-            elif match["FTHG"] == match["FTAG"]:
-                outcome = 1
-
-            else:
-                outcome = 2
-
-            rows.append({
-                "Data": pd.Timestamp(day),
-                "Mecz": (
-                    f"{match['HomeTeam']} - "
-                    f"{match['AwayTeam']}"
-                ),
-                "Poisson": poisson,
-                "Market": market,
-                "Odds": odds,
-                "Y": outcome
-            })
-
-    return rows
-
+st.dataframe(
+    odds_results.round(2),
+    hide_index=True,
+    use_container_width=True
+)
 
 # =====================================
-# 7. METRYKI
+# 8. ANALIZA BŁĘDÓW MODELU
 # =====================================
 
-def get_matrix(rows, key):
-
-    return np.stack([
-        row[key] for row in rows
-    ])
-
-
-def brier(probabilities, outcomes):
-
-    actual = np.eye(3)[outcomes]
-
-    return float(
-        np.mean(
-            np.sum(
-                (probabilities - actual) ** 2,
-                axis=1
-            )
-        )
-    )
-
-
-def logloss(probabilities, outcomes):
-
-    selected = probabilities[
-        np.arange(len(outcomes)),
-        outcomes
-    ]
-
-    return float(
-        -np.log(
-            np.clip(selected, 1e-10, 1)
-        ).mean()
-    )
-
-
-# =====================================
-# 8. URUCHOMIENIE MODELU
-# =====================================
-
-if st.button(
-    "🚀 Uruchom PATRYK MODEL 1.8",
-    type="primary"
-):
-
-    with st.spinner(
-        "Trenowanie modelu hybrydowego..."
-    ):
-
-        train_rows = generate(training)
-        test_rows = generate(testing)
-
-    if (
-        len(train_rows) < 80
-        or len(test_rows) < 30
-    ):
-
-        st.error(
-            "Za mało prognoz do trenowania "
-            "lub testowania."
-        )
-        st.stop()
-
-    train_poisson = get_matrix(
-        train_rows,
-        "Poisson"
-    )
-
-    train_market = get_matrix(
-        train_rows,
-        "Market"
-    )
-
-    test_poisson = get_matrix(
-        test_rows,
-        "Poisson"
-    )
-
-    test_market = get_matrix(
-        test_rows,
-        "Market"
-    )
-
-    y_train = np.array([
-        row["Y"]
-        for row in train_rows
-    ])
-
-    y_test = np.array([
-        row["Y"]
-        for row in test_rows
-    ])
-
-    if len(np.unique(y_train)) < 3:
-        st.error(
-            "Dane treningowe muszą zawierać "
-            "wszystkie wyniki 1X2."
-        )
-        st.stop()
-
-    # =====================================
-    # 9. MODEL HYBRYDOWY
-    # =====================================
-
-    # Łączymy logarytmy prawdopodobieństw
-    # Poissona i rynku.
-
-    X_train = np.hstack([
-        np.log(
-            np.clip(train_poisson, 1e-5, 1)
-        ),
-        np.log(
-            np.clip(train_market, 1e-5, 1)
-        )
-    ])
-
-    X_test = np.hstack([
-        np.log(
-            np.clip(test_poisson, 1e-5, 1)
-        ),
-        np.log(
-            np.clip(test_market, 1e-5, 1)
-        )
-    ])
-
-    hybrid = LogisticRegression(
-        C=0.2,
-        max_iter=2000
-    )
-
-    hybrid.fit(
-        X_train,
-        y_train
-    )
-
-    predicted = hybrid.predict_proba(
-        X_test
-    )
-
-    hybrid_probs = np.zeros_like(
-        test_poisson
-    )
-
-    for index, label in enumerate(
-        hybrid.classes_
-    ):
-
-        hybrid_probs[:, int(label)] = (
-            predicted[:, index]
-        )
-
-    # =====================================
-    # 10. PORÓWNANIE MODELI
-    # =====================================
-
-    models = {
-        "Poisson": test_poisson,
-        "Bukmacher bez marży": test_market,
-        "Model hybrydowy": hybrid_probs
-    }
-
-    results = []
-
-    for name, probabilities in models.items():
-
-        results.append({
-            "Model": name,
-            "Mecze": len(y_test),
-            "Brier 1X2": round(
-                brier(probabilities, y_test),
-                4
-            ),
-            "Log Loss": round(
-                logloss(probabilities, y_test),
-                4
-            )
-        })
-
-    st.header(
-        "📊 Porównanie modeli"
-    )
-
-    st.dataframe(
-        pd.DataFrame(results),
-        hide_index=True,
-        use_container_width=True
-    )
-
-    # =====================================
-    # 11. ANALIZA 1X2
-    # =====================================
-
-    st.header(
-        "🎯 Analiza rynków 1X2"
-    )
-
-    details = []
-
-    for k, label in enumerate(
-        ["1", "X", "2"]
-    ):
-
-        truth = (
-            y_test == k
-        ).astype(float)
-
-        details.append({
-            "Rynek": label,
-
-            "Poisson": round(
-                np.mean(
-                    (test_poisson[:, k] - truth) ** 2
-                ),
-                4
-            ),
-
-            "Bukmacher": round(
-                np.mean(
-                    (test_market[:, k] - truth) ** 2
-                ),
-                4
-            ),
-
-            "Hybrydowy": round(
-                np.mean(
-                    (hybrid_probs[:, k] - truth) ** 2
-                ),
-                4
-            ),
-
-            "Prognoza hybrydowa %": round(
-                hybrid_probs[:, k].mean() * 100,
-                2
-            ),
-
-            "Rzeczywistość %": round(
-                truth.mean() * 100,
-                2
-            )
-        })
-
-    st.dataframe(
-        pd.DataFrame(details),
-        hide_index=True,
-        use_container_width=True
-    )
-
-    # =====================================
-    # 12. HISTORYCZNE VALUE BETY
-    # =====================================
-
-    st.header(
-        "💰 Historyczny ranking VALUE"
-    )
-
-    odds = get_matrix(
-        test_rows,
-        "Odds"
-    )
-
-    ev = (
-        hybrid_probs * odds - 1
-    ) * 100
-
-    bets = []
-
-    for i, row in enumerate(test_rows):
-
-        for k, label in enumerate(
-            ["1", "X", "2"]
-        ):
-
-            if ev[i, k] >= 5:
-
-                won = (
-                    y_test[i] == k
-                )
-
-                profit = (
-                    odds[i, k] - 1
-                    if won else -1
-                )
-
-                bets.append({
-                    "Data": (
-                        row["Data"]
-                        .date()
-                        .isoformat()
-                    ),
-
-                    "Mecz": row["Mecz"],
-                    "Rynek": label,
-
-                    "Kurs": round(
-                        odds[i, k],
-                        2
-                    ),
-
-                    "P hybrydowe %": round(
-                        hybrid_probs[i, k] * 100,
-                        2
-                    ),
-
-                    "P rynku fair %": round(
-                        test_market[i, k] * 100,
-                        2
-                    ),
-
-                    "EV %": round(
-                        ev[i, k],
-                        2
-                    ),
-
-                    "Trafiony": int(won),
-
-                    "Zysk": round(
-                        profit,
-                        2
-                    )
-                })
-
-    if bets:
-
-        bets_df = pd.DataFrame(
-            bets
-        ).sort_values(
+st.header("🔍 Największe rozbieżności")
+
+df["Różnica P (p.p.)"] = (
+    df["P hybrydowe %"]
+    - df["P rynku fair %"]
+)
+
+st.write(
+    "Poniżej widzisz wskazania, w których "
+    "model najbardziej odbiegał od rynku."
+)
+
+biggest_differences = df.sort_values(
+    "Różnica P (p.p.)",
+    ascending=False
+).head(20)
+
+st.dataframe(
+    biggest_differences[
+        [
+            "Data",
+            "Mecz",
+            "Rynek",
+            "Kurs",
+            "P hybrydowe %",
+            "P rynku fair %",
+            "Różnica P (p.p.)",
             "EV %",
-            ascending=False
+            "Trafiony"
+        ]
+    ].round(2),
+    hide_index=True,
+    use_container_width=True
+)
+
+# =====================================
+# 9. DIAGNOSTYKA MODELU
+# =====================================
+
+st.header("🧠 Diagnostyka automatyczna")
+
+for _, row in calibration_df.iterrows():
+
+    market = row["Rynek"]
+    error = row["Błąd (p.p.)"]
+    count = row["Zakłady"]
+
+    if count < 30:
+
+        st.info(
+            f"Rynek {market}: tylko {count} wskazań. "
+            "Próba jest zbyt mała do mocnych wniosków."
         )
 
-        roi = (
-            bets_df["Zysk"].mean()
-            * 100
+    elif error > 5:
+
+        st.warning(
+            f"Rynek {market}: średnie prawdopodobieństwo "
+            f"modelu było wyższe od częstości trafień "
+            f"o {error:.2f} p.p."
         )
 
-        col1, col2 = st.columns(2)
+    elif error < -5:
 
-        col1.metric(
-            "Liczba zakładów",
-            len(bets_df)
-        )
-
-        col2.metric(
-            "Historyczne ROI",
-            f"{roi:.2f}%"
-        )
-
-        st.dataframe(
-            bets_df,
-            hide_index=True,
-            use_container_width=True
-        )
-
-        st.download_button(
-            "Pobierz ranking CSV",
-            bets_df.to_csv(
-                index=False
-            ).encode("utf-8-sig"),
-            "patryk_value_1_8.csv",
-            "text/csv"
+        st.info(
+            f"Rynek {market}: średnie prawdopodobieństwo "
+            f"modelu było niższe od częstości trafień "
+            f"o {abs(error):.2f} p.p."
         )
 
     else:
 
-        st.info(
-            "Brak historycznych zakładów "
-            "z EV >= 5%."
+        st.success(
+            f"Rynek {market}: średnia różnica wynosi "
+            f"{error:.2f} p.p."
         )
 
-    st.warning(
-        "Model hybrydowy był trenowany na "
-        "wcześniejszym sezonie. "
-        "Jeśli sezon testowy był już analizowany, "
-        "wynik nie jest niezależnym potwierdzeniem. "
-        "Nie dobieraj parametrów pod znane wyniki."
-    )
+st.caption(
+    "Automatyczne komunikaty opisują wyłącznie "
+    "dane historyczne. Nie dowodzą przewagi."
+)
+
+# =====================================
+# 10. EKSPORT WYNIKÓW
+# =====================================
+
+st.header("📁 Eksport analiz")
+
+st.download_button(
+    "Pobierz analizę rynków CSV",
+    market_results.to_csv(
+        index=False
+    ).encode("utf-8-sig"),
+    "patryk_1_9_rynki.csv",
+    "text/csv"
+)
+
+st.download_button(
+    "Pobierz kalibrację CSV",
+    calibration_df.to_csv(
+        index=False
+    ).encode("utf-8-sig"),
+    "patryk_1_9_kalibracja.csv",
+    "text/csv"
+)
+
+st.download_button(
+    "Pobierz pełną diagnostykę CSV",
+    df.to_csv(
+        index=False
+    ).encode("utf-8-sig"),
+    "patryk_1_9_diagnostyka.csv",
+    "text/csv"
+)
+
+st.divider()
+
+st.warning(
+    "Analiza dotyczy tylko wskazań obecnych "
+    "w eksporcie. Nie pozwala ocenić wszystkich "
+    "prognoz ani udowodnić skuteczności modelu. "
+    "Do tego potrzebujemy pełnego zbioru "
+    "prognoz dla każdego meczu, również "
+    "tych bez dodatniego EV."
+)
