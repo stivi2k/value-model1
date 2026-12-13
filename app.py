@@ -6,29 +6,29 @@ import streamlit as st
 from sklearn.linear_model import LogisticRegression
 
 st.set_page_config(
-    page_title="PATRYK VALUE MODEL 1.5",
+    page_title="PATRYK VALUE MODEL 1.6",
     page_icon="⚽",
     layout="wide"
 )
 
-st.title("⚽ PATRYK VALUE MODEL 1.5")
+st.title("⚽ PATRYK VALUE MODEL 1.6")
 
 st.caption(
-    "Kalibracja 1X2, analiza błędów "
-    "i test na późniejszym sezonie"
+    "Poisson | Dixon-Coles | Kalibracja | "
+    "Value Bets | Backtesting"
 )
 
 st.warning(
-    "Wersja badawcza. Historyczne ROI "
-    "nie gwarantuje przyszłych zysków."
+    "Model eksperymentalny. Wyniki historyczne "
+    "nie gwarantują przyszłych zysków."
 )
 
 # =====================================
-# WCZYTYWANIE DANYCH
+# 1. WCZYTYWANIE DANYCH
 # =====================================
 
 files = st.file_uploader(
-    "Wgraj kilka sezonów CSV Football-Data",
+    "Wgraj pliki CSV Football-Data",
     type="csv",
     accept_multiple_files=True
 )
@@ -36,31 +36,28 @@ files = st.file_uploader(
 if not files:
     st.stop()
 
-parts = []
+frames = []
 
 for file in files:
 
     try:
         data = pd.read_csv(file)
 
-        required = {
+        required = [
             "Date",
             "HomeTeam",
             "AwayTeam",
             "FTHG",
             "FTAG"
-        }
+        ]
 
-        if not required.issubset(data.columns):
+        missing = [
+            c for c in required
+            if c not in data.columns
+        ]
 
-            missing = sorted(
-                required - set(data.columns)
-            )
-
-            st.error(
-                f"{file.name}: brak kolumn {missing}"
-            )
-
+        if missing:
+            st.error(f"Brak kolumn: {missing}")
             st.stop()
 
         data["Date"] = pd.to_datetime(
@@ -70,7 +67,6 @@ for file in files:
         )
 
         for col in ["FTHG", "FTAG"]:
-
             data[col] = pd.to_numeric(
                 data[col],
                 errors="coerce"
@@ -80,14 +76,7 @@ for file in files:
             data["Div"] = "Liga"
 
         data = data.dropna(
-            subset=[
-                "Date",
-                "HomeTeam",
-                "AwayTeam",
-                "FTHG",
-                "FTAG",
-                "Div"
-            ]
+            subset=required + ["Div"]
         )
 
         data = data[
@@ -95,18 +84,14 @@ for file in files:
             (data["FTAG"] >= 0)
         ]
 
-        parts.append(data)
+        frames.append(data)
 
     except Exception as error:
-
-        st.error(
-            f"{file.name}: {error}"
-        )
-
+        st.error(str(error))
         st.stop()
 
 df = pd.concat(
-    parts,
+    frames,
     ignore_index=True
 )
 
@@ -124,15 +109,11 @@ df = df.sort_values(
 ).reset_index(drop=True)
 
 league = st.selectbox(
-    "Liga",
+    "Wybierz ligę",
     sorted(df["Div"].unique())
 )
 
-df = df[
-    df["Div"] == league
-].copy()
-
-# Sezon europejski zaczyna się w lipcu.
+df = df[df["Div"] == league].copy()
 
 df["Sezon"] = np.where(
     df["Date"].dt.month >= 7,
@@ -140,81 +121,57 @@ df["Sezon"] = np.where(
     df["Date"].dt.year - 1
 ).astype(int)
 
-seasons = sorted(
-    df["Sezon"].unique()
-)
+seasons = sorted(df["Sezon"].unique())
 
 if len(seasons) < 3:
-
-    st.error(
-        "Potrzeba minimum 3 sezonów: "
-        "historii, kalibracji i testu."
-    )
-
+    st.error("Potrzeba minimum 3 sezonów.")
     st.stop()
 
 test_season = st.selectbox(
     "Sezon testowy",
     seasons[2:],
     index=len(seasons) - 3,
-    format_func=lambda year:
-        f"{year}/{year + 1}"
+    format_func=lambda x: f"{x}/{x+1}"
 )
 
 cal_season = max(
-    season
-    for season in seasons
-    if season < test_season
+    s for s in seasons
+    if s < test_season
 )
 
-train = df[
-    df["Sezon"] < cal_season
-]
+train = df[df["Sezon"] < cal_season]
+cal = df[df["Sezon"] == cal_season]
+test = df[df["Sezon"] == test_season]
 
-cal = df[
-    df["Sezon"] == cal_season
-]
-
-test = df[
-    df["Sezon"] == test_season
-]
-
-if min(
-    len(train),
-    len(cal),
-    len(test)
-) < 60:
-
-    st.error(
-        "Za mało spotkań w historii, "
-        "kalibracji lub teście."
-    )
-
+if min(len(train), len(cal), len(test)) < 60:
+    st.error("Za mało danych do testu.")
     st.stop()
 
-st.info(
-    f"Historia: {len(train)} meczów | "
-    f"Kalibracja: {cal_season}/{cal_season + 1} "
-    f"({len(cal)}) | "
-    f"Test: {test_season}/{test_season + 1} "
-    f"({len(test)})"
+st.success(
+    f"Historia: {len(train)} | "
+    f"Kalibracja: {len(cal)} | "
+    f"Test: {len(test)}"
 )
 
 # =====================================
-# KURSY BUKMACHERA
+# 2. PARAMETRY MODELU
 # =====================================
 
+PRIOR = 12
+MAX_GOALS = 15
+RHO = -0.08
+
 source = st.selectbox(
-    "Kursy",
+    "Źródło kursów",
     [
-        "Średnie otwarcia Avg",
-        "Bet365 otwarcia B365"
+        "Średnie Avg",
+        "Bet365"
     ]
 )
 
-if source.startswith("Średnie"):
+if source == "Średnie Avg":
 
-    cols = {
+    odds_cols = {
         "1": "AvgH",
         "X": "AvgD",
         "2": "AvgA"
@@ -222,106 +179,208 @@ if source.startswith("Średnie"):
 
 else:
 
-    cols = {
+    odds_cols = {
         "1": "B365H",
         "X": "B365D",
         "2": "B365A"
     }
 
-PRIOR = 12
-MAX_GOALS = 15
-
 # =====================================
-# MODEL POISSONA
+# 3. WYGŁADZANIE STATYSTYK
 # =====================================
 
-def probs(history, home, away):
+def smooth(values, league_mean):
 
-    h = history[
+    n = len(values)
+
+    return (
+        values.sum() + PRIOR * league_mean
+    ) / (n + PRIOR)
+
+
+# =====================================
+# 4. SIŁA ATAKU I OBRONY
+# =====================================
+
+def expected_goals(history, home, away):
+
+    home_games = history[
         history["HomeTeam"] == home
     ]
 
-    a = history[
+    away_games = history[
         history["AwayTeam"] == away
     ]
 
-    if min(len(h), len(a)) < 3:
+    if min(
+        len(home_games),
+        len(away_games)
+    ) < 3:
         return None
 
-    gh = history["FTHG"].mean()
-    ga = history["FTAG"].mean()
+    league_home = history["FTHG"].mean()
+    league_away = history["FTAG"].mean()
 
-    if min(gh, ga) <= 0:
+    if min(league_home, league_away) <= 0:
         return None
 
-    def smooth(values, mean):
+    # ATAK GOSPODARZY
 
-        return (
-            values.sum() + PRIOR * mean
-        ) / (len(values) + PRIOR)
-
-    lh = np.clip(
-        smooth(h["FTHG"], gh)
-        * smooth(a["FTHG"], gh)
-        / gh,
-        0.1,
-        5
+    home_attack = (
+        smooth(
+            home_games["FTHG"],
+            league_home
+        ) / league_home
     )
 
-    la = np.clip(
-        smooth(a["FTAG"], ga)
-        * smooth(h["FTAG"], ga)
-        / ga,
-        0.1,
-        5
+    # OBRONA GOSPODARZY
+
+    home_defence = (
+        smooth(
+            home_games["FTAG"],
+            league_away
+        ) / league_away
     )
 
-    ph = np.array([
-        math.exp(-lh)
-        * lh**i
-        / math.factorial(i)
-        for i in range(MAX_GOALS + 1)
-    ])
+    # ATAK GOŚCI
 
-    pa = np.array([
-        math.exp(-la)
-        * la**i
-        / math.factorial(i)
-        for i in range(MAX_GOALS + 1)
-    ])
+    away_attack = (
+        smooth(
+            away_games["FTAG"],
+            league_away
+        ) / league_away
+    )
 
-    matrix = np.outer(ph, pa)
+    # OBRONA GOŚCI
+
+    away_defence = (
+        smooth(
+            away_games["FTHG"],
+            league_home
+        ) / league_home
+    )
+
+    # OCZEKIWANE BRAMKI
+
+    lambda_home = (
+        league_home
+        * home_attack
+        * away_defence
+    )
+
+    lambda_away = (
+        league_away
+        * away_attack
+        * home_defence
+    )
+
+    return (
+        float(np.clip(lambda_home, 0.1, 5)),
+        float(np.clip(lambda_away, 0.1, 5))
+    )
+
+
+# =====================================
+# 5. ROZKŁAD POISSONA
+# =====================================
+
+def poisson(k, lam):
+
+    return (
+        math.exp(-lam)
+        * lam ** k
+        / math.factorial(k)
+    )
+
+
+# =====================================
+# 6. DIXON-COLES
+# =====================================
+
+def dc_tau(x, y, lh, la, rho):
+
+    if x == 0 and y == 0:
+        return 1 - lh * la * rho
+
+    if x == 0 and y == 1:
+        return 1 + lh * rho
+
+    if x == 1 and y == 0:
+        return 1 + la * rho
+
+    if x == 1 and y == 1:
+        return 1 - rho
+
+    return 1
+
+
+# =====================================
+# 7. MACIERZ WYNIKÓW
+# =====================================
+
+def predict(history, home, away, rho=0):
+
+    goals = expected_goals(
+        history,
+        home,
+        away
+    )
+
+    if goals is None:
+        return None
+
+    lh, la = goals
+
+    matrix = np.zeros(
+        (MAX_GOALS + 1, MAX_GOALS + 1)
+    )
+
+    for i in range(MAX_GOALS + 1):
+
+        for j in range(MAX_GOALS + 1):
+
+            probability = (
+                poisson(i, lh)
+                * poisson(j, la)
+            )
+
+            correction = dc_tau(
+                i, j, lh, la, rho
+            )
+
+            if correction <= 0:
+                return None
+
+            matrix[i, j] = (
+                probability * correction
+            )
 
     matrix /= matrix.sum()
 
     i, j = np.indices(matrix.shape)
 
+    p1 = matrix[i > j].sum()
+    px = matrix[i == j].sum()
+    p2 = matrix[i < j].sum()
+
     return np.array([
-        matrix[i > j].sum(),
-        matrix[i == j].sum(),
-        matrix[i < j].sum()
+        p1,
+        px,
+        p2
     ])
 
 
 # =====================================
-# GENEROWANIE PROGNOZ
+# 8. GENEROWANIE PROGNOZ
 # =====================================
 
-def generate(season, history_before):
+def generate(season):
 
     rows = []
 
-    for day in sorted(
-        season["Date"].unique()
-    ):
+    for day in sorted(season["Date"].unique()):
 
-        history = df[
-            df["Date"] < day
-        ]
-
-        history = history[
-            history["Sezon"] >= history_before
-        ]
+        history = df[df["Date"] < day]
 
         matches = season[
             season["Date"] == day
@@ -329,26 +388,34 @@ def generate(season, history_before):
 
         for _, match in matches.iterrows():
 
-            prediction = probs(
+            raw = predict(
                 history,
                 match["HomeTeam"],
-                match["AwayTeam"]
+                match["AwayTeam"],
+                0
             )
 
-            if prediction is None:
+            dc = predict(
+                history,
+                match["HomeTeam"],
+                match["AwayTeam"],
+                RHO
+            )
+
+            if raw is None or dc is None:
                 continue
 
             try:
 
                 odds = np.array([
-                    float(match[cols[k]])
+                    float(match[odds_cols[k]])
                     for k in ["1", "X", "2"]
                 ])
 
             except (
                 KeyError,
-                TypeError,
-                ValueError
+                ValueError,
+                TypeError
             ):
                 continue
 
@@ -379,7 +446,8 @@ def generate(season, history_before):
                     f"{match['HomeTeam']} - "
                     f"{match['AwayTeam']}"
                 ),
-                "P": prediction,
+                "Poisson": raw,
+                "Dixon": dc,
                 "Fair": fair,
                 "Odds": odds,
                 "Y": outcome
@@ -389,34 +457,33 @@ def generate(season, history_before):
 
 
 # =====================================
-# METRYKI
+# 9. METRYKI
 # =====================================
 
-def matrix(rows, key):
+def get_matrix(rows, key):
 
     return np.stack([
-        row[key]
-        for row in rows
+        row[key] for row in rows
     ])
 
 
-def brier(probabilities, outcomes):
+def brier(p, y):
 
-    actual = np.eye(3)[outcomes]
+    actual = np.eye(3)[y]
 
     return np.mean(
         np.sum(
-            (probabilities - actual) ** 2,
+            (p - actual) ** 2,
             axis=1
         )
     )
 
 
-def logloss(probabilities, outcomes):
+def logloss(p, y):
 
-    selected = probabilities[
-        np.arange(len(outcomes)),
-        outcomes
+    selected = p[
+        np.arange(len(y)),
+        y
     ]
 
     return -np.mean(
@@ -427,27 +494,18 @@ def logloss(probabilities, outcomes):
 
 
 # =====================================
-# BACKTEST
+# 10. URUCHOMIENIE TESTU
 # =====================================
 
 if st.button(
-    "🚀 Uruchom test 1.5",
+    "🚀 Uruchom PATRYK MODEL 1.6",
     type="primary"
 ):
 
-    with st.spinner(
-        "Liczenie prognoz chronologicznych..."
-    ):
+    with st.spinner("Obliczanie prognoz..."):
 
-        calrows = generate(
-            cal,
-            min(seasons)
-        )
-
-        testrows = generate(
-            test,
-            min(seasons)
-        )
+        calrows = generate(cal)
+        testrows = generate(test)
 
     if (
         len(calrows) < 80
@@ -455,43 +513,49 @@ if st.button(
     ):
 
         st.error(
-            "Za mało prognoz z kompletnymi kursami. "
-            f"Kalibracja: {len(calrows)}, "
-            f"test: {len(testrows)}."
+            "Za mało prognoz do kalibracji lub testu."
         )
 
         st.stop()
 
-    Xcal = np.log(
-        np.clip(
-            matrix(calrows, "P"),
-            1e-5,
-            1
-        )
-    )
-
     ycal = np.array([
-        row["Y"]
-        for row in calrows
+        row["Y"] for row in calrows
     ])
 
     ytest = np.array([
-        row["Y"]
-        for row in testrows
+        row["Y"] for row in testrows
     ])
 
+    raw_cal = get_matrix(
+        calrows,
+        "Poisson"
+    )
+
+    raw_test = get_matrix(
+        testrows,
+        "Poisson"
+    )
+
+    dc_test = get_matrix(
+        testrows,
+        "Dixon"
+    )
+
+    market = get_matrix(
+        testrows,
+        "Fair"
+    )
+
+    # =====================================
+    # 11. KALIBRACJA
+    # =====================================
+
     if len(np.unique(ycal)) < 3:
-
         st.error(
-            "Kalibracja wymaga wszystkich "
-            "trzech wyników 1X2."
+            "W próbie kalibracyjnej brakuje "
+            "jednego z wyników 1X2."
         )
-
         st.stop()
-
-    # =====================================
-    # KALIBRACJA WIELOKLASOWA
-    # =====================================
 
     calibrator = LogisticRegression(
         C=0.2,
@@ -499,80 +563,68 @@ if st.button(
     )
 
     calibrator.fit(
-        Xcal,
+        np.log(
+            np.clip(raw_cal, 1e-5, 1)
+        ),
         ycal
     )
 
-    raw = matrix(
-        testrows,
-        "P"
-    )
-
-    market = matrix(
-        testrows,
-        "Fair"
-    )
-
-    calibrated = calibrator.predict_proba(
+    predicted = calibrator.predict_proba(
         np.log(
-            np.clip(raw, 1e-5, 1)
+            np.clip(raw_test, 1e-5, 1)
         )
     )
 
-    corrected = np.zeros_like(raw)
+    calibrated = np.zeros_like(raw_test)
 
     for index, label in enumerate(
         calibrator.classes_
     ):
-
-        corrected[:, int(label)] = (
-            calibrated[:, index]
+        calibrated[:, int(label)] = (
+            predicted[:, index]
         )
 
     # =====================================
-    # PORÓWNANIE MODELI
+    # 12. PORÓWNANIE MODELI
     # =====================================
 
-    metrics = []
+    models = {
+        "Poisson": raw_test,
+        "Dixon-Coles": dc_test,
+        "Poisson kalibrowany": calibrated,
+        "Bukmacher bez marży": market
+    }
 
-    models = [
-        ("Poisson", raw),
-        ("Poisson kalibrowany", corrected),
-        ("Bukmacher bez marży", market)
-    ]
+    results = []
 
-    for name, probabilities in models:
+    for name, probabilities in models.items():
 
-        metrics.append({
+        results.append({
             "Model": name,
             "Mecze": len(ytest),
             "Brier 1X2": round(
                 brier(probabilities, ytest),
                 4
             ),
-            "Log loss": round(
+            "Log Loss": round(
                 logloss(probabilities, ytest),
                 4
             )
         })
 
-    st.subheader(
-        "📊 Porównanie modeli na sezonie testowym"
-    )
+    st.header("📊 Porównanie modeli")
 
     st.dataframe(
-        pd.DataFrame(metrics),
+        pd.DataFrame(results),
         hide_index=True,
         use_container_width=True
     )
 
     # =====================================
-    # BRIER OSOBNO DLA RYNKÓW
+    # 13. BRIER OSOBNO DLA 1X2
     # =====================================
 
-    st.subheader(
-        "🎯 Brier osobno dla 1, X i 2"
-    )
+    st.header("🎯 Analiza 1X2")
 
     details = []
 
@@ -589,33 +641,40 @@ if st.button(
 
             "Poisson": round(
                 np.mean(
-                    (raw[:, k] - truth) ** 2
+                    (raw_test[:, k] - truth) ** 2
+                ),
+                4
+            ),
+
+            "Dixon-Coles": round(
+                np.mean(
+                    (dc_test[:, k] - truth) ** 2
                 ),
                 4
             ),
 
             "Kalibrowany": round(
                 np.mean(
-                    (corrected[:, k] - truth) ** 2
+                    (calibrated[:, k] - truth) ** 2
                 ),
                 4
             ),
 
-            "Bukmacher fair": round(
+            "Bukmacher": round(
                 np.mean(
                     (market[:, k] - truth) ** 2
                 ),
                 4
             ),
 
-            "Średnia P kalibrowana %": round(
-                corrected[:, k].mean() * 100,
-                1
+            "Prognoza %": round(
+                calibrated[:, k].mean() * 100,
+                2
             ),
 
-            "Rzeczywista częstość %": round(
+            "Rzeczywistość %": round(
                 truth.mean() * 100,
-                1
+                2
             )
         })
 
@@ -626,80 +685,18 @@ if st.button(
     )
 
     # =====================================
-    # KALIBRACJA PRAWDOPODOBIEŃSTW
+    # 14. VALUE BETS
     # =====================================
 
-    st.subheader(
-        "📈 Kalibracja: przedziały prawdopodobieństw"
-    )
+    st.header("💰 Historyczny ranking VALUE")
 
-    records = []
-
-    ranges = [
-        (0, 0.2),
-        (0.2, 0.4),
-        (0.4, 0.6),
-        (0.6, 0.8),
-        (0.8, 1.001)
-    ]
-
-    for k, label in enumerate(
-        ["1", "X", "2"]
-    ):
-
-        for low, high in ranges:
-
-            mask = (
-                (corrected[:, k] >= low)
-                &
-                (corrected[:, k] < high)
-            )
-
-            if not mask.any():
-                continue
-
-            records.append({
-                "Rynek": label,
-                "Przedział": (
-                    f"{low:.0%}–"
-                    f"{min(high, 1):.0%}"
-                ),
-                "Liczba": int(mask.sum()),
-
-                "Prognoza %": round(
-                    corrected[mask, k].mean()
-                    * 100,
-                    1
-                ),
-
-                "Rzeczywistość %": round(
-                    (ytest[mask] == k).mean()
-                    * 100,
-                    1
-                )
-            })
-
-    st.dataframe(
-        pd.DataFrame(records),
-        hide_index=True,
-        use_container_width=True
-    )
-
-    # =====================================
-    # RANKING VALUE BETÓW
-    # =====================================
-
-    st.subheader(
-        "💰 Ranking EV"
-    )
-
-    odds = matrix(
+    odds = get_matrix(
         testrows,
         "Odds"
     )
 
     ev = (
-        corrected * odds - 1
+        calibrated * odds - 1
     ) * 100
 
     bets = []
@@ -712,9 +709,7 @@ if st.button(
 
             if ev[i, k] >= 5:
 
-                won = (
-                    ytest[i] == k
-                )
+                won = ytest[i] == k
 
                 profit = (
                     odds[i, k] - 1
@@ -736,8 +731,8 @@ if st.button(
                         2
                     ),
 
-                    "P kalibrowane %": round(
-                        corrected[i, k] * 100,
+                    "P model %": round(
+                        calibrated[i, k] * 100,
                         2
                     ),
 
@@ -753,7 +748,7 @@ if st.button(
 
                     "Trafiony": int(won),
 
-                    "Zysk (j.)": round(
+                    "Zysk": round(
                         profit,
                         2
                     )
@@ -761,52 +756,54 @@ if st.button(
 
     if bets:
 
-        result = pd.DataFrame(
+        bets_df = pd.DataFrame(
             bets
         ).sort_values(
             "EV %",
             ascending=False
         )
 
-        st.metric(
-            "Liczba wskazań EV ≥ 5%",
-            len(result)
-        )
-
         roi = (
-            result["Zysk (j.)"].mean()
+            bets_df["Zysk"].mean()
             * 100
         )
 
-        st.metric(
-            "Historyczne ROI",
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Liczba zakładów",
+            len(bets_df)
+        )
+
+        col2.metric(
+            "ROI",
             f"{roi:.2f}%"
         )
 
         st.dataframe(
-            result,
+            bets_df,
             hide_index=True,
             use_container_width=True
         )
 
         st.download_button(
-            "Pobierz ranking CSV",
-            result.to_csv(
+            "Pobierz wyniki CSV",
+            bets_df.to_csv(
                 index=False
             ).encode("utf-8-sig"),
-            "patryk_value_1_5.csv",
+            "patryk_value_1_6.csv",
             "text/csv"
         )
 
     else:
 
         st.info(
-            "Brak historycznych wskazań EV ≥ 5%."
+            "Brak zakładów z EV >= 5%."
         )
 
     st.warning(
-        "To test eksploracyjny. "
-        "Jeśli sezon testowy był już analizowany, "
-        "nie jest niezależnym potwierdzeniem. "
-        "Nie zmieniaj parametrów po obejrzeniu wyników."
+        "Wyniki dotyczą danych historycznych. "
+        "Sezon wcześniej analizowany nie jest "
+        "niezależnym testem. "
+        "Nie dobieraj parametrów pod jego wynik."
     )
